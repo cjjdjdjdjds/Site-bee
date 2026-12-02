@@ -270,13 +270,18 @@
       try {
         const c = await api('/api/config');
         const banner = $('#db-banner');
-        banner.classList.toggle('hidden', c.configured);
-        if (!c.configured) {
-          const need = (c.missing && c.missing.length)
-            ? c.missing.map(m => '`' + m + '`').join(', ')
-            : '`URL` и `TOKEN`';
-          banner.textContent = '⚠️ База данных не настроена. Задайте переменные окружения ' + need +
-            ' в дашборде Layero → Environment variables, затем перезапустите проект.';
+        const dbOk = c.configured && c.db_connected;
+        banner.classList.toggle('hidden', dbOk);
+        if (!dbOk) {
+          if (c.configured) {
+            banner.textContent = '⚠️ База данных недоступна (нет соединения с Turso). Проверьте доступность БД и перезапустите проект.';
+          } else {
+            const need = (c.missing && c.missing.length)
+              ? c.missing.map(m => '`' + m + '`').join(', ')
+              : '`URL` и `TOKEN`';
+            banner.textContent = '⚠️ База данных не настроена. Проверьте переменные окружения ' + need +
+              ' (они берутся из layero.json → env либо из окружения хостинга), затем перезапустите проект.';
+          }
         }
       } catch {}
       try {

@@ -32,8 +32,33 @@ except Exception as e:  # pragma: no cover
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 PORT = int(os.environ.get("PORT", "3000"))
 
-RAW_URL = (os.environ.get("URL") or "").strip()
-RAW_TOKEN = (os.environ.get("TOKEN") or "").strip()
+
+def _layero_env_fallback():
+    """Если хостинг не подхватил переменные окружения из layero.json автоматически,
+    читаем их прямо из этого файла (он лежит в репозитории рядом с server.py и содержит
+    корректные значения). Так приложение не «слепнет» из-за незаданных env на деплое."""
+    try:
+        with open(os.path.join(BASE_DIR, "layero.json"), "r", encoding="utf-8") as f:
+            data = json.load(f)
+        env = data.get("env") or {}
+        return {k: ("" if v is None else str(v)) for k, v in env.items()}
+    except Exception:
+        return {}
+
+
+_LAYERO_ENV = _layero_env_fallback()
+
+
+def _env(key):
+    """Значение переменной: сначала os.environ, затем layero.json (fallback)."""
+    v = (os.environ.get(key) or "").strip()
+    if v:
+        return v
+    return (_LAYERO_ENV.get(key) or "").strip()
+
+
+RAW_URL = _env("URL")
+RAW_TOKEN = _env("TOKEN")
 
 LOOKS_PLACEHOLDER = re.search(
     r"your|your-db|your-turso|example|замените|вставь|placeholder|xxxx|ваша|ваш_|dummy|change-?me|todo",
@@ -47,11 +72,11 @@ CONFIGURED = bool(RAW_URL and RAW_TOKEN) and not LOOKS_PLACEHOLDER
 #  VK_ID    — id пользователя ВК (зарезервировано; владельца берём из ADMIN_ID).
 #  ADMIN_ID — VK user id владельца бота, с него сейдится права владельца сайта.
 #  VK_SECRET/VK_CONFIRM — секрет и строка-подтверждение Callback API (если вебхук валяется на этом же сервере).
-VK_TOKEN = (os.environ.get("VK_TOKEN") or "").strip()
-VK_ID = (os.environ.get("VK_ID") or "").strip()
-ADMIN_ID = (os.environ.get("ADMIN_ID") or "").strip()
-VK_SECRET = (os.environ.get("VK_SECRET") or "").strip()
-VK_CONFIRM = (os.environ.get("VK_CONFIRM") or "").strip()
+VK_TOKEN = _env("VK_TOKEN")
+VK_ID = _env("VK_ID")
+ADMIN_ID = _env("ADMIN_ID")
+VK_SECRET = _env("VK_SECRET")
+VK_CONFIRM = _env("VK_CONFIRM")
 
 app = Flask(__name__, static_folder=None)
 
@@ -343,12 +368,17 @@ def gen_code():
 
 
 def ensure_db():
+    global conn
+    # Ленивое (повторное) подключение: если старт произошёл раньше готовности сети/БД
+    # или env подтянулся позже — не висим навсегда с 503, а пробуем снова.
+    if conn is None and CONFIGURED and libsql is not None:
+        connect_db()
     if conn is None:
         return (
             jsonify(
                 {
-                    "error": "База данных не настроена. Задайте переменные окружения URL и TOKEN "
-                    "(Turso) в дашборде Layero → Environment variables."
+                    "error": "База данных недоступна. Убедитесь, что переменные окружения URL и TOKEN "
+                    "(Turso) заданы — они берутся из layero.json (раздел env) либо из окружения хостинга."
                 }
             ),
             503,
@@ -478,7 +508,13 @@ def api_config():
         missing.append("TOKEN")
     if RAW_URL and RAW_TOKEN and LOOKS_PLACEHOLDER:
         missing.append("URL/TOKEN(значения похожи на заглушки)")
-    return jsonify({"configured": CONFIGURED, "name": "Пчелка", "missing": missing})
+    db_connected = conn is not None
+    return jsonify({
+        "configured": CONFIGURED,
+        "db_connected": db_connected,
+        "name": "Пчелка",
+        "missing": missing,
+    })
 
 
 @app.route("/api/health")
