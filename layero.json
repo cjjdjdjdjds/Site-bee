@@ -1,6 +1,6 @@
 {
-  "$schema": "схема",
-  "framework": "python_web",
+  "$schema": "https://layero.ru/schema/layero-v2.json",
+  "runtime": "python_web",
   "installCommand": "pip install -r requirements.txt",
   "startCommand": "python server.py",
   "env": {

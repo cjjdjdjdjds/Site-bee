@@ -11,6 +11,7 @@ import os
 import re
 import json
 import secrets
+import threading
 import time
 import random
 import urllib.parse
@@ -30,7 +31,7 @@ except Exception as e:  # pragma: no cover
     _LIBSQL_ERR = e
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-PORT = int(os.environ.get("PORT", "3000"))
+PORT = int(os.environ.get("PORT", "8000"))
 
 
 def _layero_env_fallback():
@@ -82,54 +83,132 @@ app = Flask(__name__, static_folder=None)
 
 # ---------- База данных ----------
 conn = None
+_db_lock = threading.RLock()
+
+WEB_TABLE_NAMES = (
+    "web_users",
+    "web_admins",
+    "web_verify_codes",
+    "web_sessions",
+    "web_vacancies",
+    "web_vacancy_replies",
+    "web_support_tickets",
+    "web_support_replies",
+    "web_command_log",
+    "web_announcements",
+)
+
+
+def _reconnect_raw():
+    """Переоткрывает соединение с Turso (например, после заморозки/разморозки контейнера)."""
+    global conn
+    conn = libsql.connect(database=RAW_URL, auth_token=RAW_TOKEN)
+    return conn
 
 
 def connect_db():
     global conn
-    if not CONFIGURED:
+    with _db_lock:
+        if not CONFIGURED:
+            if libsql is None:
+                print("[DB] Библиотека libsql не установлена:", _LIBSQL_ERR)
+            else:
+                print("[DB] Переменные окружения URL/TOKEN не заданы или содержат заглушки. "
+                      "Задайте их в дашборде Layero → Environment variables.")
+            return False
         if libsql is None:
             print("[DB] Библиотека libsql не установлена:", _LIBSQL_ERR)
-        else:
-            print("[DB] Переменные окружения URL/TOKEN не заданы или содержат заглушки. "
-                  "Задайте их в дашборде Layero → Environment variables.")
-        return False
-    if libsql is None:
-        print("[DB] Библиотека libsql не установлена:", _LIBSQL_ERR)
-        return False
-    try:
-        conn = libsql.connect(database=RAW_URL, auth_token=RAW_TOKEN)
-        migrate()
-        seed_owner()
-        print("[DB] Подключение к Turso установлено, схема сайта готова.")
-        return True
-    except Exception as e:
-        print("[DB] Ошибка подключения к Turso:", e)
-        conn = None
-        return False
+            return False
+        try:
+            _reconnect_raw()
+            migrate()
+            seed_owner()
+            print("[DB] Подключение к Turso установлено, схема сайта готова.")
+            return True
+        except Exception as e:
+            print("[DB] Ошибка подключения к Turso:", e)
+            conn = None
+            return False
+
+
+def _is_sqlite_constraint_or_syntax(err):
+    msg = str(err).lower()
+    return any(k in msg for k in ("constraint", "syntax error", "no such column", "datatype mismatch"))
 
 
 def run(sql, params=()):
-    cur = conn.execute(sql, params)
-    conn.commit()
-    return cur
+    global conn
+    with _db_lock:
+        if conn is None:
+            _reconnect_raw()
+        try:
+            cur = conn.execute(sql, params)
+            conn.commit()
+            return cur
+        except Exception as e:
+            if _is_sqlite_constraint_or_syntax(e):
+                raise
+            print("[DB] Переподключение после сбоя запроса:", e)
+            _reconnect_raw()
+            cur = conn.execute(sql, params)
+            conn.commit()
+            return cur
 
 
 def fetchall(sql, params=()):
-    cur = conn.execute(sql, params)
-    cols = [d[0] for d in cur.description] if cur.description else []
-    return [dict(zip(cols, row)) for row in cur.fetchall()]
+    global conn
+    with _db_lock:
+        if conn is None:
+            _reconnect_raw()
+        try:
+            cur = conn.execute(sql, params)
+            cols = [d[0] for d in cur.description] if cur.description else []
+            return [dict(zip(cols, row)) for row in cur.fetchall()]
+        except Exception as e:
+            if _is_sqlite_constraint_or_syntax(e):
+                raise
+            print("[DB] Переподключение после сбоя чтения:", e)
+            _reconnect_raw()
+            cur = conn.execute(sql, params)
+            cols = [d[0] for d in cur.description] if cur.description else []
+            return [dict(zip(cols, row)) for row in cur.fetchall()]
 
 
 def fetchone(sql, params=()):
-    cur = conn.execute(sql, params)
-    if not cur.description:
-        return None
-    cols = [d[0] for d in cur.description]
-    row = cur.fetchone()
-    return dict(zip(cols, row)) if row else None
+    global conn
+    with _db_lock:
+        if conn is None:
+            _reconnect_raw()
+        try:
+            cur = conn.execute(sql, params)
+            if not cur.description:
+                return None
+            cols = [d[0] for d in cur.description]
+            row = cur.fetchone()
+            return dict(zip(cols, row)) if row else None
+        except Exception as e:
+            if _is_sqlite_constraint_or_syntax(e):
+                raise
+            print("[DB] Переподключение после сбоя чтения:", e)
+            _reconnect_raw()
+            cur = conn.execute(sql, params)
+            if not cur.description:
+                return None
+            cols = [d[0] for d in cur.description]
+            row = cur.fetchone()
+            return dict(zip(cols, row)) if row else None
 
 
 def migrate():
+    # Быстрая проверка при холодном старте: если все 10 таблиц сайта уже созданы,
+    # не тратим время на 10 последовательных сетевых запросов.
+    placeholders = ",".join("?" for _ in WEB_TABLE_NAMES)
+    existing = fetchone(
+        f"SELECT COUNT(*) AS cnt FROM sqlite_master WHERE type = 'table' AND name IN ({placeholders})",
+        WEB_TABLE_NAMES,
+    )
+    if existing and (existing.get("cnt") or 0) == len(WEB_TABLE_NAMES):
+        return
     # Таблицы сайта — только под префиксом web_, чтобы не мешать таблицам бота.
     tables = [
         """CREATE TABLE IF NOT EXISTS web_users (
@@ -256,12 +335,19 @@ def vk_resolve_user_id(user_id):
 
 def seed_owner():
     """Владелец сайта = пользователь из ADMIN_ID (VK user id)."""
+    existing_owner = fetchone("SELECT username FROM web_admins WHERE is_owner = 1 LIMIT 1")
+    if existing_owner and fetchone(
+        "SELECT 1 FROM web_users WHERE username = ?", (existing_owner["username"],)
+    ):
+        print("[DB] Владелец сайта:", existing_owner["username"])
+        return
+
     OWNER = None
     info = None
     if ADMIN_ID:
         info = vk_resolve_user_id(ADMIN_ID)
         if info:
-            OWNER = info["username"]
+            OWNER = normalize_username(info["username"]) or info["username"].lower()
     if not OWNER:
         OWNER = "kalashnikov3002"
         print("[DB] ADMIN_ID не задан или не распознан — владелец по умолчанию:", OWNER)
@@ -276,7 +362,7 @@ def seed_owner():
     if not fetchone("SELECT 1 FROM web_users WHERE username = ?", (OWNER,)):
         run(
             "INSERT INTO web_users (vk_id, username, display_name, level) VALUES (?, ?, ?, 1)",
-            (ADMIN_ID or None, OWNER, (info or {}).get("display_name") or OWNER),
+            (int(ADMIN_ID) if str(ADMIN_ID).isdigit() else None, OWNER, (info or {}).get("display_name") or OWNER),
         )
 
 
@@ -498,6 +584,13 @@ def send_vk_code(vk_id, username, code):
     return 0, ""
 
 
+@app.after_request
+def _no_cache_api(resp):
+    if request.path.startswith("/api"):
+        resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+    return resp
+
+
 # ---------- Маршруты API ----------
 @app.route("/api/config")
 def api_config():
@@ -508,6 +601,8 @@ def api_config():
         missing.append("TOKEN")
     if RAW_URL and RAW_TOKEN and LOOKS_PLACEHOLDER:
         missing.append("URL/TOKEN(значения похожи на заглушки)")
+    if conn is None and CONFIGURED and libsql is not None:
+        connect_db()
     db_connected = conn is not None
     return jsonify({
         "configured": CONFIGURED,
@@ -530,6 +625,8 @@ def api_rights():
 @app.route("/api/debug/env")
 def api_debug_env():
     """Диагностика: что из переменных окружения дошло до процесса (значения скрыты)."""
+    if conn is None and CONFIGURED and libsql is not None:
+        connect_db()
     def mask(v):
         if not v:
             return None
@@ -632,7 +729,7 @@ def api_request_code():
     # 3) Профиль сайта (создание при первом входе).
     if not fetchone("SELECT 1 FROM web_users WHERE vk_id = ?", (vk_id,)):
         info = vk_resolve_user_id(vk_id)
-        uname = (info or {}).get("username") or username
+        uname = normalize_username((info or {}).get("username")) or username
         if not fetchone("SELECT 1 FROM web_users WHERE username = ?", (uname,)):
             run(
                 "INSERT INTO web_users (vk_id, username, display_name) VALUES (?, ?, ?)",
@@ -688,16 +785,20 @@ def api_verify():
     if not row or row["code"] != code:
         return jsonify({"error": "Код неверный или истёк."}), 401
     run("UPDATE web_verify_codes SET used = 1 WHERE id = ?", (row["id"],))
-    wuser = fetchone("SELECT * FROM web_users WHERE username = ?", (username,))
+    wuser = fetchone("SELECT * FROM web_users WHERE vk_id = ?", (row["vk_id"],))
+    if not wuser:
+        wuser = fetchone("SELECT * FROM web_users WHERE username = ?", (username,))
+    canonical_username = wuser["username"] if wuser else username
+    vk_id = (wuser.get("vk_id") if wuser else None) or row["vk_id"]
     if wuser:
-        run("UPDATE web_users SET last_seen = datetime('now') WHERE username = ?", (username,))
+        run("UPDATE web_users SET last_seen = datetime('now') WHERE id = ?", (wuser["id"],))
     token = secrets.token_hex(24)
     run(
         "INSERT INTO web_sessions (token, vk_id, username, expires_at) VALUES (?, ?, ?, ?)",
-        (token, wuser.get("vk_id") if wuser else None, username, now_sec() + SESSION_TTL),
+        (token, vk_id, canonical_username, now_sec() + SESSION_TTL),
     )
-    bot = fetchone("SELECT * FROM users WHERE id = ?", (wuser.get("vk_id"),)) if wuser else None
-    admin = fetchone("SELECT * FROM web_admins WHERE username = ?", (username,))
+    bot = fetchone("SELECT * FROM users WHERE id = ?", (vk_id,)) if vk_id else None
+    admin = fetchone("SELECT * FROM web_admins WHERE username = ?", (canonical_username,))
     resp = jsonify({
         "ok": True,
         "user": public_user(wuser, bot),
@@ -1160,14 +1261,29 @@ def api_vk_callback():
 
 
 # ---------- Отдача фронтенда (SPA) ----------
+_SAFE_STATIC_EXTS = {
+    ".html", ".css", ".js", ".mjs", ".png", ".jpg", ".jpeg", ".gif",
+    ".svg", ".ico", ".webp", ".woff", ".woff2", ".ttf",
+}
+
+
 @app.route("/", defaults={"path": ""})
 @app.route("/<path:path>")
 def spa(path):
     if request.path.startswith("/api"):
         return jsonify({"error": "not found"}), 404
-    full = os.path.join(BASE_DIR, path)
-    if path and os.path.isfile(full):
-        return send_file(full)
+    if path:
+        # Никогда не раздаём серверные/конфигурационные и скрытые файлы (server.py, layero.json, .env и т.д.).
+        parts = [p for p in path.replace("\\", "/").split("/") if p]
+        if any(p.startswith(".") for p in parts):
+            return jsonify({"error": "not found"}), 404
+        real_base = os.path.realpath(BASE_DIR)
+        full = os.path.realpath(os.path.join(BASE_DIR, path))
+        _, ext = os.path.splitext(full.lower())
+        if full.startswith(real_base + os.sep) and ext in _SAFE_STATIC_EXTS and os.path.isfile(full):
+            return send_file(full)
+        if ext and ext != ".html":
+            return jsonify({"error": "not found"}), 404
     return send_file(os.path.join(BASE_DIR, "index.html"))
 
 
