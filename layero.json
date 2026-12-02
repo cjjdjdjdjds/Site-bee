@@ -1,0 +1,15 @@
+{
+  "$schema": "схема",
+  "framework": "python_web",
+  "installCommand": "pip install -r requirements.txt",
+  "startCommand": "python server.py",
+  "env": {
+    "TOKEN": "eyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCJ9.eyJhIjoicnciLCJpYXQiOjE3OTU2MTEzNDgsImlkIjoiMDFhMjEyYzYtYjMwMS03YzUxLWIzY2UtOWY1YWRjMjdiMTBlIiwia2lkIjoicWpYbEhLbElGQmJNX29uRDlaWEkyWFVfazVBT3h3X3JIMF9TcUZ6MmU0ZyIsInJpZCI6ImVjYmRkZGU2LTZjMTUtNDIxOS1hNzc4LTc3M2E4YTE4MGYwNCJ9.okk_qwpcqlk7tLrAcA0-2DBmeNcANmBplRwpe26TOeQggR7moNy5OMzE2A7hQhqpRkVTLCpgyQumfCW3dHbgCg",
+    "URL": "libsql://bot-pchelka-cursedd.aws-eu-west-1.turso.io",
+    "VK_TOKEN": "vk1.a.aIFN8oq73u8CUhvM-2W5RqmCG-ilOYqV3V97TafYk-rEl6a1nZBdmctQro10VCJ-mF-zjfKls74nUcPWpZbrwEiLa0xlCb1htUuIzfWF0K8SKaKgGQ1UUGGvty1qzgVILal_dGjVcgBO2lOE6leU_2X6OBw5VMrn3YwYLHQssMS2fskTg-tbGX45R9u-lEfOFHPssS7SbleiAGcMOfTQNA",
+    "VK_ID": "243696993",
+    "ADMIN_ID": "1076312001",
+    "VK_SECRET": "cursedpchelka12345678",
+    "VK_CONFIRM": "6318922c"
+  }
+}
